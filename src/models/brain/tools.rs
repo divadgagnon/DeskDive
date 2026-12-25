@@ -675,6 +675,17 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
             return Ok(Target::Query(query.into()));
         }
         if let Some(p) = fields.get("point") {
+            // Some models emit an [x, y] pair inside a point target.
+            if let Value::Array(pair) = p {
+                if let [x, y] = pair.as_slice()
+                    && let (Some(x), Some(y)) = (x.as_f64(), y.as_f64())
+                {
+                    return Ok(Target::Point(NormPoint { x, y }));
+                }
+                return Err(invalid(format!(
+                    "{field}.point must contain exactly two numbers in [0,1]"
+                )));
+            }
             return point(p, &format!("{field}.point")).map(Target::Point);
         }
     }
@@ -884,6 +895,75 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_arrays_match_named_and_flat_targets() {
+        for name in ["click", "inspect", "move"] {
+            for (x, y) in [(0.349, 0.976), (0.0, 1.0), (1.0, 0.0)] {
+                let named = update(name, json!({"target":{"point":{"x":x,"y":y}}})).unwrap();
+                assert_eq!(
+                    update(name, json!({"target":{"point":[x,y]}})).unwrap(),
+                    named
+                );
+                assert_eq!(
+                    update(name, json!({"target":{"x":x,"y":y}})).unwrap(),
+                    named
+                );
+            }
+        }
+        let scroll = json!({"target":{"point":[0.25,0.75]},"delta":1});
+        let named = json!({"target":{"point":{"x":0.25,"y":0.75}},"delta":1});
+        assert_eq!(
+            update("scroll", scroll).unwrap(),
+            update("scroll", named).unwrap()
+        );
+
+        let drag = json!({"from":{"point":[0,1]},"to":{"point":[1,0]}});
+        let flat = json!({"from":{"x":0,"y":1},"to":{"x":1,"y":0}});
+        assert_eq!(update("drag", drag).unwrap(), update("drag", flat).unwrap());
+    }
+
+    #[test]
+    fn invalid_points_are_rejected_before_dispatch() {
+        for p in [
+            json!([]),
+            json!([0]),
+            json!([0, 1, 0]),
+            json!(["0", 1]),
+            json!([0, "1"]),
+            json!([null, 1]),
+            json!([0, null]),
+            json!([true, 0]),
+            json!([[0, 1], 0]),
+            json!({"x":0}),
+            json!({"y":1}),
+            json!([-0.01, 0]),
+            json!([1, 1.01]),
+            json!([349, 976]),
+            json!([1920, 1080]),
+            json!([0.5, false]),
+        ] {
+            for name in ["click", "inspect"] {
+                assert!(
+                    update(name, json!({"target":{"point":p}})).is_err(),
+                    "{name}: {p}"
+                );
+            }
+        }
+        assert!(update("click", json!({"target":[0,1]})).is_err());
+        assert!(update("drag", json!({"from":{"point":[0,1]},"to":{"point":[2,0]}})).is_err());
+        assert!(update("click", json!({"target":{"query":"Save","point":[0,1]}})).is_err());
+        assert!(
+            checked(
+                super::super::MotorMode::Grounded,
+                "click",
+                json!({"target":{"point":[0,1]}}),
+                false
+            )
+            .unwrap_err()
+            .is_target_mismatch()
+        );
+    }
 
     #[test]
     fn gateway_flat_targets_follow_the_motor_mode() {
